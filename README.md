@@ -13,8 +13,8 @@
 ## 快速使用
 
 ```bash
-# 一键安装
-bash <(curl -fsSL https://raw.githubusercontent.com/newbietan/proxy-toolkit/main/xray-setup.sh) install
+# 一键安装（生产环境建议先下载并审阅固定版本）
+bash <(curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/newbietan/proxy-toolkit/main/xray-setup.sh) install
 ```
 
 或下载后运行（直接执行即可唤出交互式管理控制台）：
@@ -28,7 +28,7 @@ chmod +x xray-setup.sh
 
 ```bash
 apk add bash
-bash <(curl -fsSL https://raw.githubusercontent.com/newbietan/proxy-toolkit/main/xray-setup.sh) install
+bash <(curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/newbietan/proxy-toolkit/main/xray-setup.sh) install
 ```
 
 安装时会提示选择部署模式：
@@ -72,11 +72,21 @@ bash <(curl -fsSL https://raw.githubusercontent.com/newbietan/proxy-toolkit/main
 
 ---
 
+## 传输安全与旧节点迁移
+
+**Reality / XHTTP**：VLESS 链接中的 `encryption=none` 指不使用 VLESS 内层加密，并非明文传输；这两种模式分别由 REALITY 和 TLS 保护。新生成的 XHTTP 源站配置最低为 TLS 1.2。请在 Cloudflare 面板选择 [Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/)，使用有效且域名匹配的 Origin CA 或公有 CA 证书，并单独将边缘最低 TLS 版本设为 1.2 或更高。更新脚本不会改写现有源站配置或面板设置。
+
+**Hysteria 2** 使用 QUIC/TLS 1.3，但旧分享链接的 `insecure=1` 跳过了服务器身份验证。迁移不需要重装节点：
+
+1. 在服务器的可信终端用新版 `bash ./xray-setup.sh show` 获取新链接和当前证书指纹。新链接显式设置 `insecure=0` 并携带 [`pinSHA256`](https://v2.hysteria.network/docs/developers/URI-Scheme/)。
+2. 自签证书不会因链接带有指纹就自动受信。使用官方客户端时，通过可信渠道（如已验证主机密钥的 SSH）复制 `/etc/hysteria/server.crt`，将**客户端本地路径**填入本节点的 [`tls.ca`](https://v2.hysteria.network/docs/advanced/Full-Client-Config/#tls)，`tls.sni` 填证书的 DNS SAN。只复制公有证书，不复制私钥，也不要把它设为系统级根证书。Mihomo 和 sing-box 的配置见下方示例。
+3. 重新导入并核对客户端的证书或指纹设置，删除旧配置。不支持节点级信任或指纹固定的客户端应改用域名匹配的公有 CA 证书，不要打开「跳过验证」。旧证书缺少 SAN 或已过期时须先换证；换证后重新分发证书及指纹。
+
 ## 客户端配置示例
 
 ### 1. V2rayN / V2rayNG / Shadowrocket / Nekoray / Sing-box
 
-安装完成后终端会直接输出对应协议的分享链接，直接**复制分享链接导入**或**扫码导入**即可。
+安装后可复制分享链接或扫码导入。使用 Hysteria 2 自签证书时，还需按上面的说明配置节点信任；不同客户端不一定支持导入指纹，导入后请核对 TLS 设置。
 
 ### 2. Clash Meta (Mihomo)
 
@@ -110,8 +120,9 @@ proxies:
     port: 443
     ports: 20000-50000 # 开启端口跳跃时填写，单端口模式可去掉此行
     password: <认证密码>
-    sni: www.bing.com
-    skip-cert-verify: true
+    sni: "<安装时使用的 SNI>"
+    skip-cert-verify: false
+    fingerprint: "<show 输出的服务端证书 SHA-256 指纹>"
     alpn:
       - h3
 ```
@@ -172,8 +183,9 @@ proxies:
   "password": "<认证密码>",
   "tls": {
     "enabled": true,
-    "server_name": "www.bing.com",
-    "insecure": true
+    "server_name": "<安装时使用的 SNI>",
+    "insecure": false,
+    "certificate_path": "/path/on/client/server.crt"
   }
 }
 ```

@@ -47,6 +47,23 @@ json_escape() {
     printf '%s' "$s"
 }
 
+# 编码 URI 的单个字段，避免密码中的 @、# 等改变链接的含义。
+uri_escape() {
+    local LC_ALL=C value="$1" i ch
+    for ((i = 0; i < ${#value}; i++)); do
+        ch=${value:i:1}
+        case "$ch" in
+        [a-zA-Z0-9.~_-]) printf '%s' "$ch" ;;
+        *) printf '%%%02X' "'$ch" ;;
+        esac
+    done
+}
+
+is_dns_name() {
+    local LC_ALL=C label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+    [[ ${#1} -le 253 && $1 =~ ^${label}(\.${label})*$ && ! $1 =~ ^[0-9.]+$ ]]
+}
+
 check_root() {
     if [[ $EUID -ne 0 ]]; then
         log_error "请使用 root 用户运行此脚本"
@@ -700,9 +717,14 @@ get_hysteria_settings() {
 
     # 4. SNI 伪装域名
     echo "" >&2
-    echo -n "请输入伪装 SNI 域名 [默认: www.bing.com]: " >&2
-    read -r sni
-    sni="${sni:-www.bing.com}"
+    local sni
+    while true; do
+        echo -n "请输入证书的 SNI 域名 [默认: www.bing.com]: " >&2
+        read -r sni
+        sni="${sni:-www.bing.com}"
+        is_dns_name "$sni" && break
+        log_warn "请输入有效的 DNS 主机名（国际化域名请使用 Punycode）" >&2
+    done
 
     echo "${port}|${enable_hop}|${hop_start}|${hop_end}|${password}|${sni}"
 }
@@ -736,20 +758,8 @@ get_server_profile() {
     local asn=""
     local isp=""
 
-    # 优先使用 ip-api.com
-    local info_json=""
+    # 仅通过 HTTPS 查询网络信息，不向明文 HTTP 服务发送服务器 IP。
     if [[ -n "$ip" && "$ip" != "<YOUR_SERVER_IP>" ]]; then
-        info_json=$(curl -s --connect-timeout 3 -m 4 "http://ip-api.com/json/${ip}?fields=status,country,countryCode,as,isp" 2>/dev/null)
-    fi
-
-    if [[ -n "$info_json" ]] && echo "$info_json" | grep -q '"status":"success"'; then
-        country_code=$(echo "$info_json" | grep -o '"countryCode":"[^"]*"' | head -1 | cut -d'"' -f4)
-        asn=$(echo "$info_json" | grep -o '"as":"[^"]*"' | head -1 | cut -d'"' -f4 | grep -oE 'AS[0-9]+' | head -1)
-        isp=$(echo "$info_json" | grep -o '"isp":"[^"]*"' | head -1 | cut -d'"' -f4)
-    fi
-
-    # 备用方案: ipwho.is (具备 IPv6 AAAA 记录，支持纯 IPv6 环境及 IPv6 地理查询)
-    if [[ -z "$country_code" && -n "$ip" && "$ip" != "<YOUR_SERVER_IP>" ]]; then
         local who_json=""
         who_json=$(curl -s --connect-timeout 3 -m 4 "https://ipwho.is/${ip}" 2>/dev/null)
         if [[ -n "$who_json" ]] && echo "$who_json" | grep -q '"success":true'; then
@@ -1849,6 +1859,11 @@ get_latest_version() {
     echo "$latest_ver"
 }
 
+# 发布文件和重定向均须使用 HTTPS，最低 TLS 1.2。
+download_release() {
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 10 -o "$2" "$1"
+}
+
 # 安装 Xray-core
 install_xray() {
     log_info "检测系统架构..."
@@ -1864,7 +1879,7 @@ install_xray() {
     log_info "下载: ${download_url}"
 
     local tmp_dir=$(mktemp -d)
-    if ! curl -fsSL -L --connect-timeout 10 -o "${tmp_dir}/xray.zip" "${download_url}"; then
+    if ! download_release "${download_url}" "${tmp_dir}/xray.zip"; then
         log_error "下载 Xray-core 失败，请检查网络连接"
         rm -rf "${tmp_dir}"
         exit 1
@@ -1934,10 +1949,10 @@ install_hysteria() {
     log_info "下载 Hysteria 2: ${download_url}"
 
     local tmp_file=$(mktemp)
-    if ! curl -fsSL -L -o "${tmp_file}" "${download_url}"; then
+    if ! download_release "${download_url}" "${tmp_file}"; then
         download_url="https://github.com/apernet/hysteria/releases/download/${latest_ver}/hysteria-linux-${arch}"
         log_warn "从 latest 下载失败，尝试从 tag 下载: ${download_url}"
-        if ! curl -fsSL -L -o "${tmp_file}" "${download_url}"; then
+        if ! download_release "${download_url}" "${tmp_file}"; then
             log_error "Hysteria 2 下载失败，请检查网络连接或使用代理"
             rm -f "${tmp_file}"
             exit 1
@@ -2098,6 +2113,7 @@ EOF
     "network": "xhttp",
     "security": "tls",
     "tlsSettings": {
+      "minVersion": "1.2",
       "certificates": [{
         "certificateFile": "$(json_escape "$cert_file")",
         "keyFile": "$(json_escape "$key_file")"
@@ -2197,30 +2213,47 @@ EOF
     log_info "配置生成完成"
 }
 
-# 生成 Hysteria 2 自签名证书 (包含标准 SAN 扩展与合规有效期)
-generate_hysteria_cert() {
-    local sni="${1:-www.bing.com}"
-    mkdir -p "${HYSTERIA_CONFIG_DIR}"
-    log_info "生成 EC (prime256v1) 自签名证书 (SNI: ${sni}, 带 SAN 扩展)..."
-    openssl ecparam -genkey -name prime256v1 -out "${HYSTERIA_CONFIG_DIR}/server.key" 2>/dev/null
-
-    # 优先尝试使用 -addext 生成带 SAN 扩展的证书 (有效期限设为标准的 365 天)
-    if ! openssl req -new -x509 -days 365 \
-        -key "${HYSTERIA_CONFIG_DIR}/server.key" \
-        -out "${HYSTERIA_CONFIG_DIR}/server.crt" \
-        -subj "/CN=${sni}" \
-        -addext "subjectAltName = DNS:${sni}" 2>/dev/null; then
-        # 兼容旧版本 openssl
-        openssl req -new -x509 -days 365 \
-            -key "${HYSTERIA_CONFIG_DIR}/server.key" \
-            -out "${HYSTERIA_CONFIG_DIR}/server.crt" \
-            -subj "/CN=${sni}" 2>/dev/null
-    fi
-
-    chmod 600 "${HYSTERIA_CONFIG_DIR}/server.key"
-    chmod 644 "${HYSTERIA_CONFIG_DIR}/server.crt"
-    log_info "Hysteria 2 自签名证书生成完成"
+# 从实际的叶证书计算 DER 的 SHA-256；不能读取证书时不导出链接。
+cert_sha256() {
+    local fp
+    fp=$(openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null) || return 1
+    fp=${fp#*=}
+    fp=${fp//:/}
+    [[ $fp =~ ^[[:xdigit:]]{64}$ ]] || return 1
+    printf '%s' "$fp"
 }
+
+# 使用配置文件指定 SAN，兼容没有 req -addext 的 OpenSSL，不退回到只有 CN 的证书。
+generate_hysteria_cert() (
+    local sni="${1:-www.bing.com}" tmp
+    is_dns_name "$sni" || { log_error "证书需要有效的 DNS 主机名" >&2; return 1; }
+    mkdir -p "${HYSTERIA_CONFIG_DIR}" || return 1
+    umask 077
+    tmp=$(mktemp -d "${HYSTERIA_CONFIG_DIR}/.tls.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    if ! openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -pkeyopt ec_param_enc:named_curve -nodes -sha256 -days 365 -keyout "${tmp}/server.key" -out "${tmp}/server.crt" \
+        -config /dev/stdin <<EOF
+[req]
+prompt = no
+distinguished_name = dn
+x509_extensions = server_cert
+[dn]
+CN = Hysteria 2
+[server_cert]
+subjectAltName = DNS:${sni}
+basicConstraints = critical,CA:FALSE
+extendedKeyUsage = serverAuth
+EOF
+    then
+        log_error "生成 Hysteria 2 证书失败，未替换原证书或私钥" >&2
+        return 1
+    fi
+    chmod 644 "${tmp}/server.crt" &&
+        mv -f "${tmp}/server.key" "${HYSTERIA_CONFIG_DIR}/server.key" &&
+        mv -f "${tmp}/server.crt" "${HYSTERIA_CONFIG_DIR}/server.crt" || return 1
+    log_info "Hysteria 2 自签名证书生成完成"
+)
 
 # 生成 Hysteria 2 配置
 generate_hysteria_config() {
@@ -2247,7 +2280,7 @@ tls:
 
 auth:
   type: password
-  password: "${password}"
+  password: "$(json_escape "$password")"
 
 masquerade:
   type: proxy
@@ -2284,8 +2317,8 @@ PORT=${port}
 HOPPING_ENABLED=${enable_hop}
 HOP_START=${hop_start}
 HOP_END=${hop_end}
-PASSWORD=${password}
-SNI=${sni}
+PASSWORD=$(printf '%q' "$password")
+SNI=$(printf '%q' "$sni")
 SERVER_IP=${server_ip}
 SERVER_IPV6=${server_ipv6}
 INSTALL_DATE="$(date '+%Y-%m-%d %H:%M:%S')"
@@ -2566,15 +2599,23 @@ show_info() {
         [[ -n "${SERVER_IP:-}" && "${SERVER_IP}" != "<YOUR_SERVER_IP>" ]] && has_v4=true
         [[ -n "${SERVER_IPV6:-}" ]] && has_v6=true
 
+        local cert_file="${HYSTERIA_CONFIG_DIR}/server.crt" pin auth query
+        if ! pin=$(cert_sha256 "$cert_file"); then
+            log_error "无法计算 ${cert_file} 的 SHA-256 指纹；不生成分享链接或二维码。" >&2
+            return 1
+        fi
+        # 显式关闭 insecure，避免导入时继承旧值；不识别指纹时仍应执行常规 TLS 验证。
+        auth=$(uri_escape "$PASSWORD")
+        query="sni=$(uri_escape "$sni")&insecure=0&pinSHA256=${pin}${mport_param}"
         local hy2_link_v4=""
         local hy2_link_v6=""
         if [[ "$has_v4" == "true" ]]; then
-            hy2_link_v4="hysteria2://${PASSWORD}@${SERVER_IP}:${port}/?insecure=1&sni=${sni}${mport_param}#Hysteria2-IPv4"
-            [[ "$has_v6" != "true" ]] && hy2_link_v4="hysteria2://${PASSWORD}@${SERVER_IP}:${port}/?insecure=1&sni=${sni}${mport_param}#Hysteria2"
+            hy2_link_v4="hysteria2://${auth}@${SERVER_IP}:${port}/?${query}#Hysteria2"
+            [[ "$has_v6" == "true" ]] && hy2_link_v4+="-IPv4"
         fi
         if [[ "$has_v6" == "true" ]]; then
-            hy2_link_v6="hysteria2://${PASSWORD}@[${SERVER_IPV6}]:${port}/?insecure=1&sni=${sni}${mport_param}#Hysteria2-IPv6"
-            [[ "$has_v4" != "true" ]] && hy2_link_v6="hysteria2://${PASSWORD}@[${SERVER_IPV6}]:${port}/?insecure=1&sni=${sni}${mport_param}#Hysteria2"
+            hy2_link_v6="hysteria2://${auth}@[${SERVER_IPV6}]:${port}/?${query}#Hysteria2"
+            [[ "$has_v4" == "true" ]] && hy2_link_v6+="-IPv6"
         fi
 
         echo ""
@@ -2587,7 +2628,8 @@ show_info() {
         echo -e "  ${BLUE}认证密码:${NC}     ${PASSWORD}"
         echo -e "  ${BLUE}伪装 SNI:${NC}     ${sni}"
         echo -e "  ${BLUE}传输协议:${NC}     UDP / QUIC"
-        echo -e "  ${BLUE}证书校验:${NC}     允许不安全 (Insecure / Skip-cert-verify: true)"
+        echo -e "  ${BLUE}证书 SHA-256:${NC} ${pin}"
+        echo -e "  ${BLUE}证书校验:${NC}     开启。官方客户端请通过可信渠道复制 ${cert_file}，在本节点的 tls.ca 中指定；不要复制私钥。"
         echo ""
 
         if [[ "$has_v4" == "true" && "$has_v6" == "true" ]]; then
@@ -2656,7 +2698,8 @@ show_info() {
             echo -e "  • 添加 AAAA 记录指向 IPv6:   ${CYAN}${SERVER_IPV6}${NC} (支持双栈/纯IPv6源站接入)"
         fi
         echo -e "  • 开启橙色云朵（Proxied 代理隐藏源站）"
-        echo -e "  • SSL/TLS 加密模式设置为: Full (开启自定义 Origin CA 证书)"
+        echo -e "  • SSL/TLS 加密模式选择 Full (strict)，校验有效且域名匹配的 Origin CA 或公有 CA 源站证书。"
+        echo -e "  • 边缘证书的最低 TLS 版本另行设置为 1.2 或更高。"
         echo ""
         echo -e "${CYAN}--------------------------------------------${NC}"
         echo -e "${GREEN}CDN 分享链接 (全网自适应 IPv4/IPv6 访问):${NC}"
@@ -2865,12 +2908,11 @@ main() {
             local password
             local sni
 
-            port=$(echo "$hy_settings" | cut -d'|' -f1)
-            enable_hop=$(echo "$hy_settings" | cut -d'|' -f2)
-            hop_start=$(echo "$hy_settings" | cut -d'|' -f3)
-            hop_end=$(echo "$hy_settings" | cut -d'|' -f4)
-            password=$(echo "$hy_settings" | cut -d'|' -f5)
-            sni=$(echo "$hy_settings" | cut -d'|' -f6)
+            local password_sni
+            IFS='|' read -r port enable_hop hop_start hop_end password_sni <<< "$hy_settings"
+            # 最后一项是已校验的 DNS 名，密码本身可以包含分隔符。
+            password=${password_sni%|*}
+            sni=${password_sni##*|}
 
             local ips
             ips=$(configure_server_ips)
@@ -2881,7 +2923,7 @@ main() {
 
             check_port "$port" "udp"
             install_hysteria
-            generate_hysteria_cert "$sni"
+            generate_hysteria_cert "$sni" || return 1
             generate_hysteria_config "$port" "$password" "$sni"
             configure_firewall "$port" "udp"
 
