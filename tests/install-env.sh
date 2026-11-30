@@ -12,23 +12,32 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
     PATH=$work
     get_pm() { echo apt; }
     unzip() { :; }; curl() { :; }; openssl() { :; }; ss() { :; }; ufw() { :; }
-    apt-get() { fail "不应为可选依赖调用 apt-get: $*"; }
+    jq() { :; }
+    apt-get() { fail "依赖齐全时不应调用 apt-get: $*"; }
     install_deps >/dev/null
 
-    unset -f unzip
+    unset -f unzip jq
     apt-get() {
         case "$*" in
         'update -qq') ;;
-        'install -y -qq unzip')
+        'install -y -qq unzip jq')
             [[ ${DEBIAN_FRONTEND:-} == noninteractive ]] || fail '未使用非交互 debconf'
-            unzip() { :; }
+            unzip() { :; }; jq() { :; }
             ;;
+        'install -y -qq jq') : >"$work/jq-attempt"; return 1 ;;
         *) fail "意外的软件包请求: $*" ;;
         esac
     }
     install_deps >/dev/null
     command -v unzip >/dev/null || fail '未安装缺失的必需包'
+    command -v jq >/dev/null || fail '未自动安装 jq'
 
+    unset -f jq
+    install_deps >"$work/no-jq" 2>&1
+    [[ -f $work/jq-attempt && $(<"$work/no-jq") == *'[WARN]'*jq* ]] || fail '缺少 jq 时应尝试安装，失败后给出警告'
+    if (unset -f unzip; apt-get() { return 1; }; install_deps) >"$work/no-unzip" 2>&1; then
+        fail '缺少必需的 unzip 时不应继续安装'
+    fi
     curl() { printf '{\n  "tag_name": "app/v2.12.2"\n}\n'; }
     [[ $(get_api_release_tag 'https://example.invalid/latest') == app/v2.12.2 ]] || fail '无 jq 时未读出版本标签'
 )
@@ -42,4 +51,4 @@ sysctl() { [[ $1 == -p && $2 == "$NETWORK_SYSCTL_CONF" ]]; }
 enable_icmp >"$work/log"
 grep -Fqx 'net.ipv4.icmp_echo_ignore_all = 0' "$NETWORK_SYSCTL_CONF"
 grep -Fq '配置完成' "$work/log"
-printf 'OK: minimal dependencies, noninteractive apt, JSON fallback, sysctl reporting\n'
+printf 'OK: required dependencies, jq installation and fallback, noninteractive apt, sysctl reporting\n'

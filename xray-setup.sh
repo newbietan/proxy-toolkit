@@ -158,21 +158,25 @@ install_packages() {
 }
 
 install_deps() {
-    local dep missing=()
-    for dep in unzip curl openssl; do
+    local dep required=(unzip curl openssl) missing=()
+    for dep in "${required[@]}" jq; do
         command -v "$dep" &>/dev/null || missing+=("$dep")
     done
     if [[ ${#missing[@]} -eq 0 ]]; then
         log_info "依赖已就绪"
     else
         log_info "安装缺失依赖: ${missing[*]}..."
-        install_packages "$(get_pm)" "${missing[@]}"
-        for dep in "${missing[@]}"; do
+        # 按实际可用的命令判断：仅 jq 安装失败时仍可使用内置回退。
+        install_packages "$(get_pm)" "${missing[@]}" || true
+        for dep in "${required[@]}"; do
             if ! command -v "$dep" &>/dev/null; then
                 log_error "关键依赖 ${dep} 安装失败，请检查系统资源和软件源配置后重试"
                 exit 1
             fi
         done
+        if ! command -v jq &>/dev/null; then
+            log_warn "jq 未安装，将使用内置的版本解析和基础配置检查" >&2
+        fi
     fi
 
     # 安装端口检测工具
@@ -1785,7 +1789,7 @@ cleanup_port_hopping() {
 
 # ==================== 核心功能 ====================
 
-# jq 只在已安装时使用；精简系统用 Bash 提取 GitHub 的版本标签。
+# 优先用 jq 解析 GitHub 的版本标签，不可用时回退到 Bash。
 get_api_release_tag() {
     local json pattern='"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)"'
     json=$(curl -fsS "$1" 2>/dev/null) || return 1

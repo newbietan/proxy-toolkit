@@ -24,7 +24,7 @@ chmod +x xray-setup.sh
 ./xray-setup.sh
 ```
 
-安装时会检查 `curl`、`unzip` 和 `openssl`，按需安装缺失项。`jq` 只在系统已有时用于解析版本和校验 JSON，不会自动安装。
+安装时会检查 `curl`、`unzip`、`openssl` 和 `jq`，并尝试安装缺失项。`jq` 用于读取 GitHub 返回的版本号，以及检查生成的 Xray 配置是否为合法 JSON。若仅 `jq` 安装失败，脚本会提示并使用内置的版本解析和基础配置检查。
 
 **Alpine Linux 用户需先安装 bash：**
 
