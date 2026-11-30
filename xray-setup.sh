@@ -13,6 +13,7 @@ GITHUB_API="https://api.github.com/repos/XTLS/Xray-core/releases/latest"
 GITHUB_LATEST_URL="https://github.com/XTLS/Xray-core/releases/latest"
 INSTALL_INFO="${XRAY_CONFIG_DIR}/install-info.conf"
 PID_FILE="/var/run/xray.pid"
+NETWORK_SYSCTL_CONF="/etc/sysctl.d/99-proxy-toolkit.conf"
 
 HYSTERIA_DIR="/usr/local/bin"
 HYSTERIA_CONFIG_DIR="/etc/hysteria"
@@ -132,85 +133,46 @@ get_init_system() {
     fi
 }
 
-# 确保 Alpine community 仓库已启用（qrencode 位于 community 仓库）
-ensure_alpine_community_repo() {
-    if grep -q "community" /etc/apk/repositories 2>/dev/null; then
-        return 0
-    fi
-
-    local ver=$(cat /etc/alpine-release 2>/dev/null | cut -d. -f1,2)
-    if [[ -z "$ver" ]]; then
-        ver=$(awk -F. '/^[0-9]+\.[0-9]+/{print $1"."$2; exit}' /etc/os-release 2>/dev/null)
-    fi
-
-    if [[ -n "$ver" ]]; then
-        echo "https://dl-cdn.alpinelinux.org/alpine/v${ver}/community" >>/etc/apk/repositories
-        apk update >/dev/null 2>&1 || true
-        log_info "已启用 Alpine community 仓库 (v${ver})"
-    else
-        log_warn "无法确定 Alpine 版本，跳过 community 仓库配置"
-    fi
+# 自动装包不需要 debconf 选择交互界面；不更改系统或用户的全局设置。
+apt_install() {
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@"
 }
 
-# 安装软件包
-# apk 逐个安装：避免某个包（如 qrencode）安装失败导致 jq 等必需包整体失败
 install_packages() {
-    local pm="$1"
+    local pm="$1" p
     shift
-    local pkgs="$*"
-
     case $pm in
-    apt) apt-get update -qq && apt-get install -y -qq $pkgs ;;
-    yum) yum install -y -q $pkgs ;;
-    dnf) dnf install -y -q $pkgs ;;
+    apt) apt-get update -qq && apt_install "$@" ;;
+    yum) yum install -y -q "$@" ;;
+    dnf) dnf install -y -q "$@" ;;
     apk)
-        for p in $pkgs; do
+        for p in "$@"; do
             if ! apk add --no-cache "$p" >/dev/null 2>&1; then
                 log_warn "依赖安装失败: ${p}"
             fi
         done
         ;;
-    pacman) pacman -Sy --noconfirm $pkgs ;;
-    *) log_warn "未知包管理器，请确保已安装:${pkgs}" ;;
+    pacman) pacman -Sy --noconfirm "$@" ;;
+    *) log_warn "未知包管理器，请确保已安装: $*" ;;
     esac
 }
 
-# 安装依赖
 install_deps() {
-    local pm=$(get_pm)
-
-    # Alpine: 启用 community 仓库（qrencode 在 community 中）
-    if [[ "$pm" == "apk" ]]; then
-        ensure_alpine_community_repo
-    fi
-
-    # 逐个检查并安装缺失依赖
-    local pkgs=""
-    command -v unzip &>/dev/null || pkgs="$pkgs unzip"
-    command -v curl &>/dev/null || pkgs="$pkgs curl"
-    command -v jq &>/dev/null || pkgs="$pkgs jq"
-    command -v openssl &>/dev/null || pkgs="$pkgs openssl"
-    command -v qrencode &>/dev/null || pkgs="$pkgs qrencode"
-
-    if [[ -z "$pkgs" ]]; then
+    local dep missing=()
+    for dep in unzip curl openssl; do
+        command -v "$dep" &>/dev/null || missing+=("$dep")
+    done
+    if [[ ${#missing[@]} -eq 0 ]]; then
         log_info "依赖已就绪"
     else
-        log_info "安装缺失依赖:${pkgs}..."
-        install_packages "$pm" "$pkgs"
-    fi
-
-    # 验证关键依赖（unzip/curl/openssl 必需；jq/qrencode 可选）
-    local critical_missing=""
-    command -v unzip &>/dev/null || critical_missing="$critical_missing unzip"
-    command -v curl &>/dev/null || critical_missing="$critical_missing curl"
-    command -v openssl &>/dev/null || critical_missing="$critical_missing openssl"
-    if [[ -n "$critical_missing" ]]; then
-        log_error "关键依赖安装失败:${critical_missing}"
-        log_error "请检查网络连接和软件源配置后重试"
-        exit 1
-    fi
-    if ! command -v jq &>/dev/null; then
-        log_warn "jq 不可用，配置将使用内置生成逻辑（不依赖 jq）"
+        log_info "安装缺失依赖: ${missing[*]}..."
+        install_packages "$(get_pm)" "${missing[@]}"
+        for dep in "${missing[@]}"; do
+            if ! command -v "$dep" &>/dev/null; then
+                log_error "关键依赖 ${dep} 安装失败，请检查系统资源和软件源配置后重试"
+                exit 1
+            fi
+        done
     fi
 
     # 安装端口检测工具
@@ -222,9 +184,12 @@ install_deps() {
 
 # 安装端口检测工具
 install_port_tools() {
+    if command -v ss &>/dev/null || command -v lsof &>/dev/null || command -v netstat &>/dev/null; then
+        return 0
+    fi
     local pm=$(get_pm)
     case $pm in
-    apt) apt-get install -y -qq iproute2 net-tools lsof >/dev/null 2>&1 || true ;;
+    apt) apt_install iproute2 net-tools lsof >/dev/null 2>&1 || true ;;
     yum) yum install -y -q iproute net-tools lsof >/dev/null 2>&1 || true ;;
     dnf) dnf install -y -q iproute net-tools lsof >/dev/null 2>&1 || true ;;
     apk) apk add --no-cache iproute2 net-tools lsof >/dev/null 2>&1 || true ;;
@@ -242,7 +207,7 @@ install_firewall() {
     local pm=$(get_pm)
     log_info "未检测到防火墙，正在安装..."
     case $pm in
-    apt) apt-get install -y -qq ufw >/dev/null 2>&1 ;;
+    apt) apt_install ufw >/dev/null 2>&1 ;;
     yum) yum install -y -q firewalld >/dev/null 2>&1 ;;
     dnf) dnf install -y -q firewalld >/dev/null 2>&1 ;;
     apk) apk add --no-cache iptables >/dev/null 2>&1 ;;
@@ -1618,31 +1583,19 @@ EOF
 enable_icmp() {
     log_info "配置 ICMP (允许 ping) 与双栈网络参数..."
 
-    # 1. 允许 IPv4 ICMP Ping
-    local current=$(cat /proc/sys/net/ipv4/icmp_echo_ignore_all 2>/dev/null)
-    if [[ "$current" != "0" ]]; then
-        echo 0 >/proc/sys/net/ipv4/icmp_echo_ignore_all 2>/dev/null || true
-    fi
-
-    # 2. 确保 IPv6 双栈 Wildcard 监听正常运作 (bindv6only=0)
-    if [[ -f /proc/sys/net/ipv6/bindv6only ]]; then
-        echo 0 >/proc/sys/net/ipv6/bindv6only 2>/dev/null || true
-    fi
-
-    # 持久化 sysctl
-    cat >/etc/sysctl.d/99-proxy-toolkit.conf <<EOF
-net.ipv4.icmp_echo_ignore_all = 0
-net.ipv6.bindv6only = 0
-net.ipv4.ip_forward = 1
-EOF
+    local settings=('net.ipv4.icmp_echo_ignore_all = 0' 'net.ipv4.ip_forward = 1')
     if [[ -d /proc/sys/net/ipv6 ]]; then
-        echo "net.ipv6.conf.all.forwarding = 1" >>/etc/sysctl.d/99-proxy-toolkit.conf
+        settings+=('net.ipv6.bindv6only = 0' 'net.ipv6.conf.all.forwarding = 1')
     fi
-
-    sysctl -p /etc/sysctl.d/99-proxy-toolkit.conf >/dev/null 2>&1 || true
-
+    if ! printf '%s\n' "${settings[@]}" >"$NETWORK_SYSCTL_CONF"; then
+        log_warn "无法写入 ${NETWORK_SYSCTL_CONF}，未应用网络参数" >&2
+        return 1
+    fi
+    if ! sysctl -p "$NETWORK_SYSCTL_CONF" >/dev/null; then
+        log_warn "网络参数未全部生效；容器内的 /proc/sys 可能只读或权限受限" >&2
+        return 1
+    fi
     log_info "ICMP 及双栈网络参数配置完成"
-    return 0
 }
 
 # 配置防火墙（遵循最小侵入与增量放行原则）
@@ -1832,6 +1785,17 @@ cleanup_port_hopping() {
 
 # ==================== 核心功能 ====================
 
+# jq 只在已安装时使用；精简系统用 Bash 提取 GitHub 的版本标签。
+get_api_release_tag() {
+    local json pattern='"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)"'
+    json=$(curl -fsS "$1" 2>/dev/null) || return 1
+    if command -v jq &>/dev/null; then
+        jq -r '.tag_name // empty' <<<"$json"
+    elif [[ $json =~ $pattern ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+}
+
 # 获取 Xray-core 最新版本号
 get_latest_version() {
     local latest_ver=""
@@ -1841,18 +1805,12 @@ get_latest_version() {
 
     # 方法2: 如果重定向失败，尝试 API
     if [[ -z "$latest_ver" ]]; then
-        local api_response=$(curl -s ${GITHUB_API} 2>/dev/null)
-        if command -v jq &>/dev/null; then
-            latest_ver=$(echo "$api_response" | jq -r '.tag_name // empty' 2>/dev/null)
-        fi
-        if [[ -z "$latest_ver" ]]; then
-            latest_ver=$(echo "$api_response" | grep -o '"tag_name":"[^"]*"' | head -1 | cut -d'"' -f4)
-        fi
+        latest_ver=$(get_api_release_tag "$GITHUB_API") || latest_ver=""
     fi
 
     # 方法3: 使用默认版本
     if [[ -z "$latest_ver" ]]; then
-        log_warn "获取版本失败，使用默认版本 v25.6.8"
+        log_warn "获取版本失败，使用默认版本 v25.6.8" >&2
         latest_ver="v25.6.8"
     fi
 
@@ -1917,13 +1875,7 @@ get_latest_hysteria_version() {
 
     # 方法2: 如果重定向失败，尝试 API
     if [[ -z "$latest_ver" ]]; then
-        local api_response=$(curl -s "${HYSTERIA_GITHUB_API}" 2>/dev/null)
-        if command -v jq &>/dev/null; then
-            latest_ver=$(echo "$api_response" | jq -r '.tag_name // empty' 2>/dev/null)
-        fi
-        if [[ -z "$latest_ver" ]]; then
-            latest_ver=$(echo "$api_response" | grep -o '"tag_name":"[^"]*"' | head -1 | cut -d'"' -f4)
-        fi
+        latest_ver=$(get_api_release_tag "$HYSTERIA_GITHUB_API") || latest_ver=""
     fi
 
     # 方法3: 默认版本兜底
@@ -2489,6 +2441,13 @@ show_status() {
     echo ""
 }
 
+# 每个可用地址输出一条可直接复制的文本链接。
+print_share_link() {
+    [[ -n "$2" ]] || return 0
+    echo -e "${GREEN}$1:${NC}"
+    printf '%s\n' "$2"
+}
+
 # 显示连接信息
 show_info() {
     if [[ ! -f "${INSTALL_INFO}" ]]; then
@@ -2542,44 +2501,8 @@ show_info() {
         echo -e "  ${BLUE}SID:${NC}          ${SHORT_ID}"
         echo ""
 
-        if [[ "$has_v4" == "true" && "$has_v6" == "true" ]]; then
-            echo -e "${CYAN}--------------------------------------------${NC}"
-            echo -e "${GREEN}IPv4 节点分享链接:${NC}"
-            echo -e "${reality_link_v4}"
-            echo ""
-            echo -e "${GREEN}IPv6 节点分享链接:${NC}"
-            echo -e "${reality_link_v6}"
-            echo ""
-            if command -v qrencode &>/dev/null; then
-                echo -e "${CYAN}--------------------------------------------${NC}"
-                echo -e "${GREEN}IPv4 二维码:${NC}"
-                qrencode -t ANSIUTF8 "${reality_link_v4}"
-                echo ""
-                echo -e "${CYAN}--------------------------------------------${NC}"
-                echo -e "${GREEN}IPv6 二维码:${NC}"
-                qrencode -t ANSIUTF8 "${reality_link_v6}"
-            fi
-        elif [[ "$has_v6" == "true" ]]; then
-            echo -e "${CYAN}--------------------------------------------${NC}"
-            echo -e "${GREEN}IPv6 节点分享链接:${NC}"
-            echo -e "${reality_link_v6}"
-            echo ""
-            if command -v qrencode &>/dev/null; then
-                echo -e "${CYAN}--------------------------------------------${NC}"
-                echo -e "${GREEN}IPv6 二维码:${NC}"
-                qrencode -t ANSIUTF8 "${reality_link_v6}"
-            fi
-        else
-            echo -e "${CYAN}--------------------------------------------${NC}"
-            echo -e "${GREEN}分享链接:${NC}"
-            echo -e "${reality_link_v4}"
-            echo ""
-            if command -v qrencode &>/dev/null; then
-                echo -e "${CYAN}--------------------------------------------${NC}"
-                echo -e "${GREEN}二维码:${NC}"
-                qrencode -t ANSIUTF8 "${reality_link_v4}"
-            fi
-        fi
+        print_share_link "IPv4 节点分享链接" "$reality_link_v4"
+        print_share_link "IPv6 节点分享链接" "$reality_link_v6"
     fi
 
     # 极速抗封锁模式 (Hysteria 2)
@@ -2601,7 +2524,7 @@ show_info() {
 
         local cert_file="${HYSTERIA_CONFIG_DIR}/server.crt" pin auth query
         if ! pin=$(cert_sha256 "$cert_file"); then
-            log_error "无法计算 ${cert_file} 的 SHA-256 指纹；不生成分享链接或二维码。" >&2
+            log_error "无法计算 ${cert_file} 的 SHA-256 指纹；不生成分享链接。" >&2
             return 1
         fi
         # 显式关闭 insecure，避免导入时继承旧值；不识别指纹时仍应执行常规 TLS 验证。
@@ -2632,44 +2555,8 @@ show_info() {
         echo -e "  ${BLUE}证书校验:${NC}     开启。官方客户端请通过可信渠道复制 ${cert_file}，在本节点的 tls.ca 中指定；不要复制私钥。"
         echo ""
 
-        if [[ "$has_v4" == "true" && "$has_v6" == "true" ]]; then
-            echo -e "${CYAN}--------------------------------------------${NC}"
-            echo -e "${GREEN}IPv4 节点分享链接:${NC}"
-            echo -e "${hy2_link_v4}"
-            echo ""
-            echo -e "${GREEN}IPv6 节点分享链接:${NC}"
-            echo -e "${hy2_link_v6}"
-            echo ""
-            if command -v qrencode &>/dev/null; then
-                echo -e "${CYAN}--------------------------------------------${NC}"
-                echo -e "${GREEN}IPv4 二维码:${NC}"
-                qrencode -t ANSIUTF8 "${hy2_link_v4}"
-                echo ""
-                echo -e "${CYAN}--------------------------------------------${NC}"
-                echo -e "${GREEN}IPv6 二维码:${NC}"
-                qrencode -t ANSIUTF8 "${hy2_link_v6}"
-            fi
-        elif [[ "$has_v6" == "true" ]]; then
-            echo -e "${CYAN}--------------------------------------------${NC}"
-            echo -e "${GREEN}IPv6 节点分享链接:${NC}"
-            echo -e "${hy2_link_v6}"
-            echo ""
-            if command -v qrencode &>/dev/null; then
-                echo -e "${CYAN}--------------------------------------------${NC}"
-                echo -e "${GREEN}IPv6 二维码:${NC}"
-                qrencode -t ANSIUTF8 "${hy2_link_v6}"
-            fi
-        else
-            echo -e "${CYAN}--------------------------------------------${NC}"
-            echo -e "${GREEN}分享链接:${NC}"
-            echo -e "${hy2_link_v4}"
-            echo ""
-            if command -v qrencode &>/dev/null; then
-                echo -e "${CYAN}--------------------------------------------${NC}"
-                echo -e "${GREEN}二维码:${NC}"
-                qrencode -t ANSIUTF8 "${hy2_link_v4}"
-            fi
-        fi
+        print_share_link "IPv4 节点分享链接" "$hy2_link_v4"
+        print_share_link "IPv6 节点分享链接" "$hy2_link_v6"
     fi
 
     # CDN 模式信息
@@ -2702,27 +2589,10 @@ show_info() {
         echo -e "  • 边缘证书的最低 TLS 版本另行设置为 1.2 或更高。"
         echo ""
         echo -e "${CYAN}--------------------------------------------${NC}"
-        echo -e "${GREEN}CDN 分享链接 (全网自适应 IPv4/IPv6 访问):${NC}"
-        echo ""
-        echo -e "${cdn_link}"
-        echo ""
-
-        # 生成二维码（如果 qrencode 可用）
-        if command -v qrencode &>/dev/null; then
-            echo -e "${CYAN}--------------------------------------------${NC}"
-            echo -e "${GREEN}CDN 二维码:${NC}"
-            echo ""
-            qrencode -t ANSIUTF8 "${cdn_link}"
-        fi
+        print_share_link "CDN 分享链接 (全网自适应 IPv4/IPv6 访问)" "$cdn_link"
     fi
 
     echo ""
-    if ! command -v qrencode &>/dev/null; then
-        echo -e "${CYAN}============================================${NC}"
-        echo -e "${YELLOW}提示: 安装 qrencode 可显示二维码${NC}"
-        echo -e "${CYAN}============================================${NC}"
-        echo ""
-    fi
 }
 
 # 重启服务
@@ -2877,7 +2747,7 @@ main() {
 
         install_deps
         enable_bbr
-        enable_icmp
+        enable_icmp || true  # 容器可能不允许调整内核参数，警告后继续安装。
 
         if [[ "$mode" == "direct" ]]; then
             local port

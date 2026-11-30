@@ -1,6 +1,6 @@
 # proxy-toolkit
 
-极简代理一键部署脚本，单文件、无依赖。支持主流的 **VLESS + Reality (TCP)**、**Hysteria 2 (UDP 弱网加速/端口跳跃)** 以及 **VLESS + XHTTP (CDN 隐藏 IP)** 三大核心模式。
+单文件 Bash 代理部署脚本。支持主流的 **VLESS + Reality (TCP)**、**Hysteria 2 (UDP 弱网加速/端口跳跃)** 以及 **VLESS + XHTTP (CDN 隐藏 IP)** 三大核心模式。
 
 ## 部署模式
 
@@ -23,6 +23,8 @@ bash <(curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n
 chmod +x xray-setup.sh
 ./xray-setup.sh
 ```
+
+安装时会检查 `curl`、`unzip` 和 `openssl`，按需安装缺失项。`jq` 只在系统已有时用于解析版本和校验 JSON，不会自动安装。
 
 **Alpine Linux 用户需先安装 bash：**
 
@@ -52,7 +54,7 @@ bash <(curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n
 ./xray-setup.sh install     # 安装节点服务并生成配置（交互式选择模式）
 ./xray-setup.sh uninstall   # 卸载当前节点服务并清理规则
 ./xray-setup.sh status      # 查看服务运行状态
-./xray-setup.sh show        # 显示节点信息、分享链接及二维码
+./xray-setup.sh show        # 显示节点信息和可复制的分享链接
 ./xray-setup.sh restart     # 重启当前节点服务
 ./xray-setup.sh update      # 更新核心程序 (Xray 或 Hysteria)
 ./xray-setup.sh bbr         # 开启系统 BBR 拥塞控制
@@ -68,7 +70,8 @@ bash <(curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n
 - 公钥、Short ID（Reality 模式）
 - 伪装域名 (SNI)
 - 对应协议的一键导入分享链接（双栈环境同时提供 IPv4 链接与带 `[IPv6]` 标准格式的 IPv6 链接）
-- 终端二维码（支持客户端直接扫码导入）
+
+分享链接包含节点凭据。粘贴日志或截图前，请遮盖完整链接和 UUID / 认证密码。
 
 ---
 
@@ -86,7 +89,7 @@ bash <(curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n
 
 ### 1. V2rayN / V2rayNG / Shadowrocket / Nekoray / Sing-box
 
-安装后可复制分享链接或扫码导入。使用 Hysteria 2 自签证书时，还需按上面的说明配置节点信任；不同客户端不一定支持导入指纹，导入后请核对 TLS 设置。
+安装后可复制终端里的文本分享链接，粘贴到客户端导入。使用 Hysteria 2 自签证书时，还需按上面的说明配置节点信任；不同客户端不一定支持导入指纹，导入后请核对 TLS 设置。
 
 ### 2. Clash Meta (Mihomo)
 
@@ -286,6 +289,10 @@ journalctl -u hysteria-server -f
 tail -f /var/log/xray/error.log
 tail -f /var/log/hysteria/error.log
 ```
+
+### 6. Debian 安装日志中的 `debconf`、`Killed` 是乱码吗？
+
+不是。`debconf: falling back` 表示切换交互界面；`apt-get ... Killed` 则是安装进程被强制终止。可用 `journalctl -k -b | grep -Ei 'oom|killed process'` 检查是否为内存不足；容器内可能需要由宿主机查看。`/proc/sys` 报 `Read-only file system` 表示内核参数不可写，不等于节点服务没有启动。若中文字形本身显示为方框或 `�`，再用 `locale charmap` 核对 UTF-8，并检查终端字体。
 
 ## License
 

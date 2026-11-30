@@ -18,7 +18,6 @@ name=node.example
 pass='test @|&#/%"'
 v4=192.0.2.1
 v6=2001:db8::1
-qrencode() { printf '%s\n' "$3" >> "$work/qr"; }
 
 generate_hysteria_cert "$name" >/dev/null
 openssl verify -purpose sslserver -CAfile "$cert" "$cert" >/dev/null
@@ -31,7 +30,6 @@ cmp "$cert" "$work/original.crt"
 
 check_links() {
     save_hysteria_info 443 "$3" 20000 21000 "$pass" "$name" "$1" "$2" >/dev/null
-    : > "$work/qr"
     show_info > "$work/show"
     python3 - "$work" "$cert" "$pass" "$name" "$@" <<'PY'
 import hashlib, ssl, sys
@@ -41,7 +39,6 @@ work, cert, password, sni, v4, v6, hop = sys.argv[1:]
 work = Path(work)
 pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path(cert).read_text())).hexdigest()
 links = [line for line in (work / 'show').read_text().splitlines() if line.startswith('hysteria2://')]
-assert links == (work / 'qr').read_text().splitlines()
 hosts = [v for v in (v4, v6) if v]
 assert len(links) == len(hosts)
 for link, host in zip(links, hosts):
@@ -69,9 +66,8 @@ check_links "$v4" '' false
 mv "$cert" "$work/cdn.crt"
 for state in missing corrupt; do
     if [[ $state == corrupt ]]; then printf 'not a certificate\n' > "$cert"; fi
-    : > "$work/qr"
     if show_info > "$work/show" 2>&1; then fail "$state certificate accepted"; fi
-    if grep -q 'hysteria2://' "$work/show" || [[ -s $work/qr ]]; then fail 'unverified link exported'; fi
+    if grep -q 'hysteria2://' "$work/show"; then fail 'unverified link exported'; fi
 done
 
 # 只检查配置生成器：不调用 Xray、读取外部证书或接触系统服务。
@@ -79,6 +75,12 @@ generate_uuid() { echo '00000000-0000-4000-8000-000000000001'; }
 generate_keys() { printf 'Private: test-private\nPublic: test-public\n'; }
 generate_short_id() { echo '0123456789abcdef'; }
 get_cert_content() { printf '%s|%s\n' "$work/cdn.crt" "$HYSTERIA_CONFIG_DIR/server.key"; }
+generate_config direct '' 443 "$name" "$v4" "$v6" >/dev/null
+show_info > "$work/show"
+[[ $(grep -c '^vless://' "$work/show") == 2 ]]
+grep -Fq "@${v4}:443?encryption=none&flow=xtls-rprx-vision&security=reality" "$work/show"
+grep -Fq "@[${v6}]:443?encryption=none&flow=xtls-rprx-vision&security=reality" "$work/show"
+
 generate_config cdn "$name" 443 '' "$v4" '' >/dev/null
 python3 - "$XRAY_CONFIG" <<'PY'
 import json, sys
@@ -88,4 +90,6 @@ assert stream['security'] == 'tls' and stream['tlsSettings']['minVersion'] == '1
 PY
 show_info > "$work/show"
 grep -Fq 'Full (strict)' "$work/show"
-printf 'OK: certificate, IPv4/IPv6 links and QR, rotation, fail-closed export, CDN TLS\n'
+[[ $(grep -c '^vless://' "$work/show") == 1 ]]
+grep -Fq "@${name}:443?encryption=none&security=tls" "$work/show"
+printf 'OK: certificate, text links for all three modes, rotation, fail-closed export, CDN TLS\n'
